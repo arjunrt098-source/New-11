@@ -1,0 +1,304 @@
+// ══════════════════════════════════════════════════════════════════════
+//  Wickless Candle SMC Strategy
+// ══════════════════════════════════════════════════════════════════════
+//  • Detects candles with NO upper wick (supply) or NO lower wick (demand)
+//  • Trend via swing-structure: HH/HL = uptrend, LH/LL = downtrend + CHoCH
+//  • Long  only in uptrend  (no-lower-wick candle → demand zone)
+//  • Short only in downtrend (no-upper-wick candle → supply zone)
+//  • Entry = limit order at the wickless edge; 1 : 1 R : R
+//  • SL = recent swing low − buffer (long) / swing high + buffer (short)
+//  • Setup invalid if price doesn't tap zone within 9 candles
+//  • Setup invalid if an unfilled FVG / imbalance exists below the candle
+// ══════════════════════════════════════════════════════════════════════
+
+//@version=5
+strategy("Wickless Candle SMC Strategy",
+     shorttitle   = "WicklessSMC",
+     overlay      = true,
+     pyramiding   = 0,
+     default_qty_type  = strategy.percent_of_equity,
+     default_qty_value = 100,
+     commission_type   = strategy.commission.percent,
+     commission_value  = 0.05,
+     slippage     = 1,
+     calc_on_every_tick = false)
+
+// ─────────────────────────────────────────────
+//  INPUTS
+// ─────────────────────────────────────────────
+// Trend
+i_swingLen   = input.int(5,    "Swing Lookback Length",
+                 minval=2, maxval=50, group="Trend",
+                 tooltip="Bars each side to confirm a swing high / low")
+
+// Entry
+i_maxWait    = input.int(9,    "Max Candles to Wait",
+                 minval=1, maxval=50, group="Entry",
+                 tooltip="Pending order expires after this many bars")
+i_slBuffer   = input.float(2.0,"SL Buffer (Points)",
+                 minval=0, step=0.5, group="Entry",
+                 tooltip="Extra distance beyond the recent swing for SL")
+
+// FVG filter
+i_fvgLook    = input.int(5,    "FVG Lookback",
+                 minval=1, maxval=20, group="FVG Filter",
+                 tooltip="3-candle groups scanned for imbalance below setup")
+
+// Visuals
+i_showMarks  = input.bool(true,"Show Setup Markers",      group="Visuals")
+i_showBG     = input.bool(true,"Show Trend Background",   group="Visuals")
+i_showLevels = input.bool(true,"Show Entry / SL / TP Lines", group="Visuals")
+
+// ─────────────────────────────────────────────
+//  SWING-POINT DETECTION
+// ─────────────────────────────────────────────
+float pivotHi = ta.pivothigh(high, i_swingLen, i_swingLen)
+float pivotLo = ta.pivotlow(low,  i_swingLen, i_swingLen)
+
+var float swHi1 = na
+var float swHi2 = na
+var float swLo1 = na
+var float swLo2 = na
+
+if not na(pivotHi)
+    swHi2 := swHi1
+    swHi1 := pivotHi
+
+if not na(pivotLo)
+    swLo2 := swLo1
+    swLo1 := pivotLo
+
+// ─────────────────────────────────────────────
+//  TREND  (HH / HL / LH / LL  +  CHoCH)
+// ─────────────────────────────────────────────
+var int mktTrend = 0   // 1 = up · −1 = down · 0 = undefined
+
+bool isHH = not na(swHi1) and not na(swHi2) and swHi1 > swHi2
+bool isHL = not na(swLo1) and not na(swLo2) and swLo1 > swLo2
+bool isLH = not na(swHi1) and not na(swHi2) and swHi1 < swHi2
+bool isLL = not na(swLo1) and not na(swLo2) and swLo1 < swLo2
+
+if isHH and isHL
+    mktTrend := 1
+else if isLH and isLL
+    mktTrend := -1
+
+// Change of Character
+if mktTrend == 1 and isLL
+    mktTrend := -1
+else if mktTrend == -1 and isHH
+    mktTrend := 1
+
+// Background tint
+bgcolor(i_showBG ? (mktTrend == 1 ? color.new(color.green, 93) :
+                    mktTrend == -1 ? color.new(color.red,   93) : na) : na,
+        title="Trend Background")
+
+// ─────────────────────────────────────────────
+//  WICKLESS-CANDLE DETECTION
+// ─────────────────────────────────────────────
+bool noLowWick  = low  == math.min(open, close) and open != close
+bool noHighWick = high == math.max(open, close) and open != close
+
+// ─────────────────────────────────────────────
+//  FVG / IMBALANCE  — below current candle
+// ─────────────────────────────────────────────
+//  Scans recent 3-candle groups for Fair Value Gaps
+//  whose zone sits entirely below the current candle.
+//  If found → setup is invalidated.
+fvgBelowDetected() =>
+    bool found = false
+    if bar_index > i_fvgLook + 2
+        for i = 1 to i_fvgLook
+            // Bullish FVG  (gap-up imbalance)
+            //   newest low > oldest high  ⇒  gap zone top = low[i]
+            if low[i] > high[i + 2]
+                if low[i] < low
+                    found := true
+                    break
+            // Bearish FVG  (gap-down imbalance)
+            //   newest high < oldest low  ⇒  gap zone top = low[i + 2]
+            if high[i] < low[i + 2]
+                if low[i + 2] < low
+                    found := true
+                    break
+    found
+
+bool hasFVG = fvgBelowDetected()
+
+// ─────────────────────────────────────────────
+//  PENDING-ORDER STATE
+// ─────────────────────────────────────────────
+var float pLongPrice = na
+var float pLongSL    = na
+var float pLongTP    = na
+var int   pLongBars  = 0
+
+var float pShortPrice = na
+var float pShortSL    = na
+var float pShortTP    = na
+var int   pShortBars  = 0
+
+// ─────────────────────────────────────────────
+//  CANCEL ON TREND FLIP
+// ─────────────────────────────────────────────
+if not na(pLongPrice) and mktTrend != 1
+    strategy.cancel("Long")
+    pLongPrice := na
+
+if not na(pShortPrice) and mktTrend != -1
+    strategy.cancel("Short")
+    pShortPrice := na
+
+// ═════════════════════════════════════════════
+//  LONG  SETUP  — no-lower-wick  +  uptrend
+// ═════════════════════════════════════════════
+bool validLong = noLowWick
+     and mktTrend == 1
+     and not hasFVG
+     and na(pLongPrice)
+     and strategy.position_size == 0
+
+if validLong and not na(swLo1)
+    float _sl   = swLo1 - i_slBuffer
+    float _dist = low - _sl
+    if _dist > 0
+        pLongPrice := low
+        pLongSL    := _sl
+        pLongTP    := low + _dist
+        pLongBars  := i_maxWait
+        // cancel any stale opposite pending
+        if not na(pShortPrice)
+            strategy.cancel("Short")
+            pShortPrice := na
+
+// manage pending long
+if not na(pLongPrice)
+    if strategy.position_size > 0
+        pLongPrice := na                       // filled → clear
+    else if pLongBars <= 0
+        strategy.cancel("Long")                // expired
+        pLongPrice := na
+    else
+        strategy.entry("Long",  strategy.long, limit = pLongPrice)
+        strategy.exit("Long Exit", "Long",     stop  = pLongSL,
+                                                limit = pLongTP)
+        pLongBars -= 1
+
+// ═════════════════════════════════════════════
+//  SHORT  SETUP  — no-upper-wick  +  downtrend
+// ═════════════════════════════════════════════
+bool validShort = noHighWick
+     and mktTrend == -1
+     and not hasFVG
+     and na(pShortPrice)
+     and strategy.position_size == 0
+
+if validShort and not na(swHi1)
+    float _sl   = swHi1 + i_slBuffer
+    float _dist = _sl - high
+    if _dist > 0
+        pShortPrice := high
+        pShortSL    := _sl
+        pShortTP    := high - _dist
+        pShortBars  := i_maxWait
+        if not na(pLongPrice)
+            strategy.cancel("Long")
+            pLongPrice := na
+
+// manage pending short
+if not na(pShortPrice)
+    if strategy.position_size < 0
+        pShortPrice := na                      // filled → clear
+    else if pShortBars <= 0
+        strategy.cancel("Short")               // expired
+        pShortPrice := na
+    else
+        strategy.entry("Short", strategy.short, limit = pShortPrice)
+        strategy.exit("Short Exit", "Short",    stop  = pShortSL,
+                                                 limit = pShortTP)
+        pShortBars -= 1
+
+// ─────────────────────────────────────────────
+//  VISUALS  — markers & levels
+// ─────────────────────────────────────────────
+plotshape(i_showMarks and validLong,  "Long Setup ▲",
+     shape.triangleup,   location.belowbar,
+     color.green, size = size.small)
+
+plotshape(i_showMarks and validShort, "Short Setup ▼",
+     shape.triangledown, location.abovebar,
+     color.red,   size = size.small)
+
+// entry lines
+plot(i_showLevels and not na(pLongPrice)  ? pLongPrice  : na,
+     "Long Entry",  color.green, 2, plot.style_linebr)
+plot(i_showLevels and not na(pShortPrice) ? pShortPrice : na,
+     "Short Entry", color.red,   2, plot.style_linebr)
+
+// SL lines
+plot(i_showLevels and not na(pLongPrice)  ? pLongSL  : na,
+     "Long SL",  color.new(color.orange, 30), 1, plot.style_linebr)
+plot(i_showLevels and not na(pShortPrice) ? pShortSL : na,
+     "Short SL", color.new(color.orange, 30), 1, plot.style_linebr)
+
+// TP lines
+plot(i_showLevels and not na(pLongPrice)  ? pLongTP  : na,
+     "Long TP",  color.new(color.teal, 30), 1, plot.style_linebr)
+plot(i_showLevels and not na(pShortPrice) ? pShortTP : na,
+     "Short TP", color.new(color.teal, 30), 1, plot.style_linebr)
+
+// ─────────────────────────────────────────────
+//  INFO TABLE  (top-right corner)
+// ─────────────────────────────────────────────
+var table infoTbl = table.new(position.top_right, 2, 6,
+     bgcolor = color.new(color.black, 80), border_width = 1)
+
+if barstate.islast
+    string tStr = mktTrend == 1  ? "UP ▲"   :
+                  mktTrend == -1 ? "DOWN ▼"  : "—"
+    color  tCol = mktTrend == 1  ? color.green :
+                  mktTrend == -1 ? color.red   : color.gray
+
+    table.cell(infoTbl, 0, 0, "Trend",
+         text_color = color.white, text_size = size.small)
+    table.cell(infoTbl, 1, 0, tStr,
+         text_color = tCol,        text_size = size.small)
+
+    table.cell(infoTbl, 0, 1, "Swing Hi",
+         text_color = color.white, text_size = size.small)
+    table.cell(infoTbl, 1, 1, str.tostring(swHi1, format.mintick),
+         text_color = color.white, text_size = size.small)
+
+    table.cell(infoTbl, 0, 2, "Swing Lo",
+         text_color = color.white, text_size = size.small)
+    table.cell(infoTbl, 1, 2, str.tostring(swLo1, format.mintick),
+         text_color = color.white, text_size = size.small)
+
+    table.cell(infoTbl, 0, 3, "Pend Long",
+         text_color = color.white, text_size = size.small)
+    table.cell(infoTbl, 1, 3, na(pLongPrice) ? "—" :
+         str.tostring(pLongPrice, format.mintick) +
+         " (" + str.tostring(pLongBars) + " bars left)",
+         text_color = color.green, text_size = size.small)
+
+    table.cell(infoTbl, 0, 4, "Pend Short",
+         text_color = color.white, text_size = size.small)
+    table.cell(infoTbl, 1, 4, na(pShortPrice) ? "—" :
+         str.tostring(pShortPrice, format.mintick) +
+         " (" + str.tostring(pShortBars) + " bars left)",
+         text_color = color.red,   text_size = size.small)
+
+    table.cell(infoTbl, 0, 5, "FVG Below",
+         text_color = color.white, text_size = size.small)
+    table.cell(infoTbl, 1, 5, hasFVG ? "YES ✗" : "NO ✓",
+         text_color = hasFVG ? color.red : color.green,
+         text_size  = size.small)
+
+// ─────────────────────────────────────────────
+//  ALERTS
+// ─────────────────────────────────────────────
+alertcondition(validLong,  "Wickless Long Setup",
+     "No-lower-wick demand zone detected in uptrend")
+alertcondition(validShort, "Wickless Short Setup",
+     "No-upper-wick supply zone detected in downtrend")
